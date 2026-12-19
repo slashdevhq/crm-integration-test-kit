@@ -16,8 +16,8 @@ Open an issue with:
 
 1. Keep it free of third-party dependencies: Python 3.10+ standard library only.
 2. Keep the built-in demo offline and in memory. Never add code that modifies local user files or calls live accounts.
-3. Never let a scenario report `PASS` when a required check was skipped. Raise `NotSupported` so the runner reports `COULDN'T CHECK`.
-4. Add or update unit tests that would fail if your change were broken.
+3. Never let a scenario report `PASS` when something was not really tested. Raise `NotSupported` so the runner reports `COULDN'T CHECK`.
+4. For a new check, add a sync that is broken in that way to `tests/test_broken_syncs.py` and show that it fails.
 5. Run the demo and the full test suite before opening a pull request:
 
 ```bash

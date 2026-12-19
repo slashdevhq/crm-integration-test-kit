@@ -1,7 +1,7 @@
-"""Adapters wiring the in-memory CRM, billing tool and stand-in syncs to the kit."""
+"""Connects the in-memory CRM, billing tool and stand-in syncs to the test kit."""
 from typing import Any
 
-from kit.adapter import SyncAdapter, SyncStats, validate_side
+from kit.adapter import Counter, SyncAdapter, SyncStats
 
 from .sync_batch import BatchSync
 from .sync_careful import CarefulSync
@@ -10,92 +10,85 @@ from .systems import ContactSystem
 
 
 class InMemorySyncAdapter(SyncAdapter):
-    """Full-control adapter for testing any stand-in sync against MockCRM and MockBilling."""
+    """An adapter with every optional control, as a local test setup could have."""
+
+    I_CONFIRMED_BOTH_ACCOUNTS_ARE_EMPTY_TEST_ACCOUNTS = True
 
     def __init__(self, name: str, sync_cls: type[Any]) -> None:
         self.name = name
-        self.crm = ContactSystem("crm", prefix="DEMO-CRM")
-        self.billing = ContactSystem("billing", prefix="DEMO-BILL")
-        self.sync = sync_cls(self.crm, self.billing)
+        self.systems = {
+            "crm": ContactSystem("crm", prefix="DEMO-CRM"),
+            "billing": ContactSystem("billing", prefix="DEMO-BILL"),
+        }
+        self.sync = sync_cls(self.systems["crm"], self.systems["billing"])
+        self.waits: list[int] = []
+        self.sync.sleep = self.waits.append  # Note down waits instead of sitting through them.
 
-    def _side(self, side: str) -> ContactSystem:
-        validate_side(side)
-        return self.crm if side == "crm" else self.billing
+    def describe_account(self, side: str) -> str:
+        return f"made-up {'CRM' if side == 'crm' else 'billing tool'} in memory"
 
-    def reset(self) -> None:
-        self.crm.reset()
-        self.billing.reset()
+    def reset_sync_state(self) -> None:
+        for system in self.systems.values():
+            system.reset_test_controls()
         self.sync.reset()
 
     def create(self, side: str, fields: dict[str, Any]) -> str:
-        return self._side(side).user_create(fields)
+        return self.systems[side].user_create(fields)
 
     def update(self, side: str, record_id: str, fields: dict[str, Any]) -> None:
-        self._side(side).user_update(record_id, fields)
+        self.systems[side].user_update(record_id, fields)
 
     def delete(self, side: str, record_id: str) -> None:
-        self._side(side).user_delete(record_id)
+        self.systems[side].user_delete(record_id)
 
     def list_records(self, side: str) -> list[dict[str, Any]]:
-        return self._side(side).list_all()
+        return self.systems[side].list_all()
 
     def run_sync(self) -> SyncStats:
-        self.crm.reset_write_counter()
-        self.billing.reset_write_counter()
+        before = {side: system.sync_writes for side, system in self.systems.items()}
         self.sync.run_sync()
         return SyncStats(
-            writes_to_crm=self.crm.sync_writes,
-            writes_to_billing=self.billing.sync_writes,
+            writes_to_crm=self.systems["crm"].sync_writes - before["crm"],
+            writes_to_billing=self.systems["billing"].sync_writes - before["billing"],
         )
 
-    def set_time(self, side: str, iso_timestamp: str) -> None:
-        self._side(side).set_time(iso_timestamp)
+    def set_time(self, side: str, iso_timestamp: str) -> str:
+        self.systems[side].set_time(iso_timestamp)
+        return self.systems[side].now.isoformat()
 
-    def advance_time(self, seconds: int) -> None:
-        self.crm.advance_time(seconds)
-        self.billing.advance_time(seconds)
+    def advance_time(self, seconds: int) -> int:
+        for system in self.systems.values():
+            system.advance_time(seconds)
+        return seconds
 
     def merge(self, side: str, keep_id: str, drop_id: str) -> None:
-        self._side(side).user_merge(keep_id, drop_id)
+        self.systems[side].user_merge(keep_id, drop_id)
 
-    def replay_events(self, side: str, mode: str) -> None:
-        self._side(side).replay_events(mode)
+    def replay_events(self, side: str, mode: str) -> Counter:
+        return self.systems[side].replay_events(mode)
 
-    def inject_failure(
-        self, side: str, kind: str, after: int = 0, count: int = 1
-    ) -> None:
-        self._side(side).inject_failure(kind, after=after, count=count)
+    def inject_failure(self, side: str, kind: str, after: int = 0, count: int = 1) -> Counter:
+        return self.systems[side].inject_failure(kind, after=after, count=count)
 
 
-class BasicCapabilitiesAdapter(SyncAdapter):
-    """Wraps any adapter, exposing only basic CRUD + run_sync (no time/event/fault controls).
+class BasicAdapter(SyncAdapter):
+    """The same adapter with only the required methods, like a plain sandbox account."""
 
-    Demonstrates how the kit reports COULDN'T CHECK when a real test sandbox
-    cannot simulate timeouts, crashes, rate limits, merges or clock skew.
-    """
+    I_CONFIRMED_BOTH_ACCOUNTS_ARE_EMPTY_TEST_ACCOUNTS = True
 
-    def __init__(self, inner: SyncAdapter, name: str | None = None) -> None:
+    def __init__(self, inner: InMemorySyncAdapter) -> None:
+        self.name = f"{inner.name} (basic adapter)"
+        self.describe_account = inner.describe_account
+        self.reset_sync_state = inner.reset_sync_state
+        self.create = inner.create
+        self.update = inner.update
+        self.delete = inner.delete
+        self.list_records = inner.list_records
         self._inner = inner
-        self.name = name or f"{inner.name} (basic adapter)"
-
-    def reset(self) -> None:
-        self._inner.reset()
-
-    def create(self, side: str, fields: dict[str, Any]) -> str:
-        return self._inner.create(side, fields)
-
-    def update(self, side: str, record_id: str, fields: dict[str, Any]) -> None:
-        self._inner.update(side, record_id, fields)
-
-    def delete(self, side: str, record_id: str) -> None:
-        self._inner.delete(side, record_id)
-
-    def list_records(self, side: str) -> list[dict[str, Any]]:
-        return self._inner.list_records(side)
 
     def run_sync(self) -> SyncStats:
         self._inner.run_sync()
-        return SyncStats(writes_to_crm=None, writes_to_billing=None)
+        return SyncStats()
 
 
 DEMO_SYNCS: dict[str, type[Any]] = {
@@ -106,14 +99,5 @@ DEMO_SYNCS: dict[str, type[Any]] = {
 
 
 def make_demo_adapter(name: str, basic: bool = False) -> SyncAdapter:
-    if name not in DEMO_SYNCS:
-        valid = ", ".join(DEMO_SYNCS)
-        raise ValueError(f"Unknown sync {name!r}. Choose from: {valid}")
-    adapter: SyncAdapter = InMemorySyncAdapter(name, DEMO_SYNCS[name])
-    if basic:
-        return BasicCapabilitiesAdapter(adapter)
-    return adapter
-
-
-def make_demo_adapters(basic: bool = False) -> list[SyncAdapter]:
-    return [make_demo_adapter(name, basic=basic) for name in DEMO_SYNCS]
+    adapter = InMemorySyncAdapter(name, DEMO_SYNCS[name])
+    return BasicAdapter(adapter) if basic else adapter

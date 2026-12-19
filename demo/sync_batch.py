@@ -1,15 +1,17 @@
-"""Stand-in sync 3: a scheduled polling sync with common real-world mistakes.
+"""Stand-in sync 3: checks both lists on a schedule, with common mistakes.
+
+DEMO ONLY. The mistakes are there on purpose.
 
 What it gets right:
-- Polls current state directly (immune to duplicate or out-of-order webhooks)
+- Reads current contacts and never reads change notices
 - Compares UTC timestamps on same-field edits
-- Checks whether values actually changed before writing (avoids echo loops)
+- Checks whether values changed before writing
 
 Common mistakes left in on purpose:
 - Fetches only page 1 (50 contacts) and forgets pagination
 - Record-level last-write-wins (overwrites unrelated fields and loses to clock skew)
 - Resurrects contacts deleted on one side when the other side is edited
-- Ignores merges, skips empty strings, and overwrites opt-out with False
+- Ignores deletes and merges, skips empty strings, and overwrites opt-out with False
 - Advances its watermark past rate-limited records and checkpoints links only at the end
 """
 from datetime import datetime

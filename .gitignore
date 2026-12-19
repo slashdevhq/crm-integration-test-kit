@@ -8,3 +8,6 @@ __pycache__/
 *.log
 .env*
 .DS_Store
+
+# Your own adapter, so it is not committed by accident.
+/my_*.py

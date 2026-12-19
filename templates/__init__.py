@@ -1,1 +1,1 @@
-"""Starter templates for connecting your own test CRM and billing accounts."""
+"""Starter file for connecting your own test accounts."""

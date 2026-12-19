@@ -1,112 +1,128 @@
-"""Tiny adapter contract between the test scenarios and any two-way CRM sync.
+"""The small class you fill in to connect the test kit to your own two-way sync.
 
-WARNING: Run this test kit against dedicated test accounts only, never live
-customer data. Scenarios create, edit, merge and delete contacts.
+WARNING: empty test accounts only, never live customer data. The scenarios
+create, edit, merge and delete contacts, and your sync runs on both accounts.
 """
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 SIDES = ("crm", "billing")
+FIELDS = ("email", "name", "phone", "company", "opted_out")
+
+# Called after the sync has run. Says how often something really happened.
+Counter = Callable[[], int]
 
 
 class NotSupported(Exception):
-    """Raised when an adapter cannot perform a test control.
-
-    The runner turns this into COULDN'T CHECK rather than PASS or FAIL.
-    """
+    """This adapter cannot do that. The runner reports COULDN'T CHECK."""
 
 
+# run_sync() must turn your own tools' errors into these four types. The kit cannot
+# know that, say, a ReadTimeout from your web library means "timed out".
 class SyncTimeoutError(Exception):
-    """Raised when a remote write saved the record but timed out before replying."""
+    """A write timed out, so the sync does not know whether it was saved."""
 
 
 class RateLimitError(Exception):
-    """Raised when a remote system rejects a write with a rate limit error."""
+    """One side said "too many requests" and the sync gave up for now."""
 
 
 class SimulatedCrash(Exception):
-    """Raised to simulate the sync process crashing mid-batch."""
+    """The sync process died part-way, because the test made it."""
+
+
+class SyncStopped(Exception):
+    """The sync refused to go on because something looked wrong.
+
+    If a person has to release your sync afterwards, do that in the next run_sync().
+    """
 
 
 @dataclass
 class SyncStats:
-    """Counts reported by one sync run.
-
-    Leave counts as None if your adapter cannot observe write counts on each side.
-    """
+    """Writes made by one sync run. Leave as None if you cannot count them."""
 
     writes_to_crm: int | None = None
     writes_to_billing: int | None = None
 
 
-def validate_side(side: str) -> str:
-    """Confirm side is 'crm' or 'billing'."""
-    if side not in SIDES:
-        raise ValueError(f"Unknown side {side!r}. Expected 'crm' or 'billing'.")
-    return side
-
-
 class SyncAdapter:
-    """Base class for connecting a two-way sync to the test kit.
-
-    Subclass this and implement the six core methods (reset, create, update,
-    delete, list_records, run_sync). Implement the optional control methods
-    (set_time, advance_time, merge, replay_events, inject_failure) when your
-    test environment supports them. Any control left unimplemented raises
-    NotSupported so the kit marks those scenarios COULDN'T CHECK.
-    """
+    """Fill in the required methods. Add optional ones only if they really work."""
 
     name: str = "custom"
 
-    # --- Core methods (required) ---
+    # The runner reads this itself, then still checks both accounts are empty.
+    I_CONFIRMED_BOTH_ACCOUNTS_ARE_EMPTY_TEST_ACCOUNTS: bool = False
 
-    def reset(self) -> None:
-        """Clear test records and sync state before a scenario starts."""
-        raise NotImplementedError("Subclasses must implement reset()")
+    # --- Required ---
+
+    def describe_account(self, side: str) -> str:
+        """Say which account this is, read from the live connection if you can.
+
+        Shown before the first write, so a person can spot the wrong account.
+        """
+        raise NotImplementedError
+
+    def reset_sync_state(self) -> None:
+        """Make the sync forget everything: links, queues, forced failures, test clocks.
+
+        Do NOT delete contacts here. The kit removes its own.
+        """
+        raise NotImplementedError
 
     def create(self, side: str, fields: dict[str, Any]) -> str:
-        """Create a contact on 'crm' or 'billing' and return its record ID."""
-        raise NotImplementedError("Subclasses must implement create()")
+        """Create one contact and return its ID."""
+        raise NotImplementedError
 
     def update(self, side: str, record_id: str, fields: dict[str, Any]) -> None:
-        """Update only the keys present in fields on record_id.
-
-        An omitted key means untouched. A key set to "" means explicitly emptied.
-        """
-        raise NotImplementedError("Subclasses must implement update()")
+        """Change only the keys in fields. A missing key is untouched; "" empties it."""
+        raise NotImplementedError
 
     def delete(self, side: str, record_id: str) -> None:
-        """Delete record_id on 'crm' or 'billing'."""
-        raise NotImplementedError("Subclasses must implement delete()")
+        """Delete one contact. The kit only passes IDs of contacts it made."""
+        raise NotImplementedError
 
     def list_records(self, side: str) -> list[dict[str, Any]]:
-        """Return all active contacts on 'crm' or 'billing'."""
-        raise NotImplementedError("Subclasses must implement list_records()")
+        """Return EVERY contact, from every page, with "id" and all five FIELDS.
+
+        Never filter or remove duplicates: this list is how the kit notices that an
+        account is not empty, and how it finds duplicates.
+        """
+        raise NotImplementedError
 
     def run_sync(self) -> SyncStats:
-        """Run one sync cycle (or wait for webhooks to settle) and return SyncStats."""
-        raise NotImplementedError("Subclasses must implement run_sync()")
+        """Run the sync once, wait until it has finished, and return SyncStats."""
+        raise NotImplementedError
 
-    # --- Optional test controls (raise NotSupported when unavailable) ---
+    # --- Optional. Each must return proof that it worked, or it doesn't count. ---
 
-    def set_time(self, side: str, iso_timestamp: str) -> None:
-        """Set the clock and time zone offset for one side."""
-        raise NotSupported(f"adapter cannot set the clock on {side}")
+    def set_time(self, side: str, iso_timestamp: str) -> str:
+        """Set one side's clock. Return the time that side now reports."""
+        raise NotSupported("adapter cannot set the clocks")
 
-    def advance_time(self, seconds: int) -> None:
-        """Move both sides' clocks forward by the given number of seconds."""
-        raise NotSupported("adapter cannot control clocks between edits")
+    def advance_time(self, seconds: int) -> int:
+        """Move both clocks forward (or wait). Return the seconds moved."""
+        raise NotSupported("adapter cannot move the clocks between edits")
 
     def merge(self, side: str, keep_id: str, drop_id: str) -> None:
-        """Merge drop_id into keep_id on one side."""
-        raise NotSupported(f"adapter cannot merge two contacts on {side}")
+        """Merge one contact into another. The kit checks that drop_id is gone."""
+        raise NotSupported("adapter cannot merge two contacts")
 
-    def replay_events(self, side: str, mode: str) -> None:
-        """Control event delivery from one side: 'duplicate', 'reverse' or 'echo'."""
-        raise NotSupported(f"adapter cannot control event delivery ({mode}) on {side}")
+    def replay_events(self, side: str, mode: str) -> Counter:
+        """Change how change notices from one side reach the sync in its next run.
 
-    def inject_failure(
-        self, side: str, kind: str, after: int = 0, count: int = 1
-    ) -> None:
-        """Inject a write failure on one side: 'timeout_after_save', 'rate_limit' or 'crash'."""
-        raise NotSupported(f"adapter cannot force failure ({kind}) on {side}")
+        "duplicate": send the latest notice again. "original": send the first notice
+        again. "reverse": send waiting notices newest first. "echo": send the notice
+        caused by the sync's own last write. Return a function that counts how many of
+        these notices the sync has received.
+        """
+        raise NotSupported(f"adapter cannot control change notices ({mode})")
+
+    def inject_failure(self, side: str, kind: str, after: int = 0, count: int = 1) -> Counter:
+        """Make the sync's calls to one side fail, `count` times, after `after` good ones.
+
+        "timeout_after_save": save, then time out. "rate_limit": refuse the write.
+        "crash": kill the sync at that write. "empty_list": answer "no contacts" when
+        the sync lists them. Return a function that counts how often it fired.
+        """
+        raise NotSupported(f"adapter cannot force a failure ({kind})")

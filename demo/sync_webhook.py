@@ -1,8 +1,10 @@
-"""Stand-in sync 2: a webhook-style sync with common real-world mistakes.
+"""Stand-in sync 2: reacts to change notices (webhooks), with common mistakes.
+
+DEMO ONLY. The mistakes are there on purpose.
 
 What it gets right:
 - Sends only the fields present in each update event (different-field edits merge)
-- Processes all queued create events (large first imports copy every contact)
+- Processes every waiting create notice (a big first import copies every contact)
 
 Common mistakes left in on purpose:
 - No event deduplication or timestamp ordering
@@ -79,8 +81,8 @@ class WebhookSync:
         return new_links
 
     def run_sync(self) -> None:
-        crm_events = self.crm.peek_events()
-        bill_events = self.billing.peek_events()
+        crm_events = self.crm.read_events()
+        bill_events = self.billing.read_events()
 
         new_links = self._apply_side_events(crm_events, "crm", self.billing)
         new_links.extend(self._apply_side_events(bill_events, "billing", self.crm))

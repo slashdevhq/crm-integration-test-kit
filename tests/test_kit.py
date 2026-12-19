@@ -1,18 +1,16 @@
-"""Tests for the test kit runner, verdict rules, COULDN'T CHECK logic and all 15 scenarios.
+"""Tests for verdicts, reports, the command line, the demo systems and the demo syncs.
 
-Every scenario is verified to PASS on a careful sync AND to FAIL when the
-matching guard is intentionally broken. Expected counts are computed by hand.
+Expected numbers are worked out by hand in the comments.
 """
-import io
+import ast
 import unittest
-from contextlib import redirect_stdout
-from typing import Any
+from pathlib import Path
 
 import run as cli
-from demo.adapters import BasicCapabilitiesAdapter, InMemorySyncAdapter, make_demo_adapter
+from demo.adapters import DEMO_SYNCS, InMemorySyncAdapter, make_demo_adapter
 from demo.sync_careful import CarefulSync
-from demo.systems import ContactSystem, SYNC_FIELDS
-from kit.adapter import SyncAdapter, SyncStats, validate_side
+from demo.systems import ContactSystem, parse_utc
+from kit.adapter import RateLimitError, SimulatedCrash, SyncStopped, SyncTimeoutError
 from kit.runner import (
     COULD_NOT_CHECK,
     FAIL,
@@ -21,409 +19,302 @@ from kit.runner import (
     SuiteReport,
     format_comparison,
     format_report,
-    run_scenario,
     run_suite,
 )
 from kit.scenarios import SCENARIOS
-
-SCENARIO_BY_ID = {s.id: s for s in SCENARIOS}
-
-
-class VerdictRulesTest(unittest.TestCase):
-    """Verify overall verdict never says PASS when anything failed or was skipped."""
-
-    def test_empty_results_is_could_not_check(self) -> None:
-        # 0 passed, 0 failed, 0 couldn't check -> cannot claim PASS.
-        report = SuiteReport("empty", ())
-        self.assertEqual(report.passed, 0)
-        self.assertEqual(report.failed, 0)
-        self.assertEqual(report.could_not_check, 0)
-        self.assertEqual(report.overall, COULD_NOT_CHECK)
-
-    def test_all_pass_is_pass(self) -> None:
-        # 2 passed + 0 failed + 0 couldn't check = 2 -> PASS.
-        results = (
-            ScenarioResult("s1", "One", PASS, "exp", "ok"),
-            ScenarioResult("s2", "Two", PASS, "exp", "ok"),
-        )
-        report = SuiteReport("good", results)
-        self.assertEqual(report.passed, 2)
-        self.assertEqual(report.failed, 0)
-        self.assertEqual(report.could_not_check, 0)
-        self.assertEqual(report.overall, PASS)
-
-    def test_any_could_not_check_prevents_pass(self) -> None:
-        # 2 passed + 0 failed + 1 couldn't check = 3 -> COULDN'T CHECK (never PASS).
-        results = (
-            ScenarioResult("s1", "One", PASS, "exp", "ok"),
-            ScenarioResult("s2", "Two", PASS, "exp", "ok"),
-            ScenarioResult("s3", "Three", COULD_NOT_CHECK, "exp", "Could not check: no clock"),
-        )
-        report = SuiteReport("partial", results)
-        self.assertEqual(report.passed, 2)
-        self.assertEqual(report.failed, 0)
-        self.assertEqual(report.could_not_check, 1)
-        self.assertEqual(report.overall, COULD_NOT_CHECK)
-        rendered = format_report(report)
-        self.assertIn("Overall: COULDN'T CHECK", rendered)
-        self.assertIn("Could not check (overall cannot be PASS):", rendered)
-        self.assertIn("s3", rendered)
-
-    def test_fail_beats_could_not_check(self) -> None:
-        # 1 passed + 1 failed + 1 couldn't check = 3 -> FAIL.
-        results = (
-            ScenarioResult("s1", "One", PASS, "exp", "ok"),
-            ScenarioResult("s2", "Two", FAIL, "exp", "wrong"),
-            ScenarioResult("s3", "Three", COULD_NOT_CHECK, "exp", "skipped"),
-        )
-        report = SuiteReport("mixed", results)
-        self.assertEqual(report.passed, 1)
-        self.assertEqual(report.failed, 1)
-        self.assertEqual(report.could_not_check, 1)
-        self.assertEqual(report.overall, FAIL)
-
-
-class BasicAdapterCapabilitiesTest(unittest.TestCase):
-    """Verify an adapter without time/merge/event/fault controls gets COULDN'T CHECK."""
-
-    def test_basic_adapter_runs_6_and_skips_9(self) -> None:
-        # Hand-counted across the 15 scenarios:
-        # 6 scenarios run with CRUD + run_sync alone:
-        #   different_field_merge, delete_vs_edit, missing_vs_cleared,
-        #   opt_out_wins, large_initial_import, email_normalization
-        # 9 scenarios require optional controls (clock, merge, replay, or fault injection):
-        #   duplicate_event, out_of_order_events, same_field_conflict, sync_loop,
-        #   timeout_after_save, contact_merge, timezone_and_clock_skew,
-        #   rate_limit_mid_batch, crash_and_retry
-        # Sum: 6 + 9 = 15.
-        adapter = make_demo_adapter("careful", basic=True)
-        report = run_suite(adapter)
-
-        expected_pass = {
-            "different_field_merge",
-            "delete_vs_edit",
-            "missing_vs_cleared",
-            "opt_out_wins",
-            "large_initial_import",
-            "email_normalization",
-        }
-        expected_skipped = {
-            "duplicate_event",
-            "out_of_order_events",
-            "same_field_conflict",
-            "sync_loop",
-            "timeout_after_save",
-            "contact_merge",
-            "timezone_and_clock_skew",
-            "rate_limit_mid_batch",
-            "crash_and_retry",
-        }
-        actual_pass = {r.id for r in report.results if r.status == PASS}
-        actual_skipped = {r.id for r in report.results if r.status == COULD_NOT_CHECK}
-
-        self.assertEqual(len(SCENARIOS), 15)
-        self.assertEqual(report.passed, 6)
-        self.assertEqual(report.failed, 0)
-        self.assertEqual(report.could_not_check, 9)
-        self.assertEqual(actual_pass, expected_pass)
-        self.assertEqual(actual_skipped, expected_skipped)
-        self.assertEqual(report.overall, COULD_NOT_CHECK)
-
-    def test_sync_loop_reports_could_not_check_without_write_counts(self) -> None:
-        inner = InMemorySyncAdapter("careful", CarefulSync)
-
-        class NoStatsAdapter(SyncAdapter):
-            name = "no-stats"
-
-            def reset(self) -> None:
-                inner.reset()
-
-            def create(self, side: str, fields: dict[str, Any]) -> str:
-                return inner.create(side, fields)
-
-            def update(self, side: str, record_id: str, fields: dict[str, Any]) -> None:
-                inner.update(side, record_id, fields)
-
-            def delete(self, side: str, record_id: str) -> None:
-                inner.delete(side, record_id)
-
-            def list_records(self, side: str) -> list[dict[str, Any]]:
-                return inner.list_records(side)
-
-            def replay_events(self, side: str, mode: str) -> None:
-                inner.replay_events(side, mode)
-
-            def run_sync(self) -> SyncStats:
-                inner.run_sync()
-                return SyncStats(writes_to_crm=None, writes_to_billing=None)
-
-        result = run_scenario(NoStatsAdapter(), SCENARIO_BY_ID["sync_loop"])
-        self.assertEqual(result.status, COULD_NOT_CHECK)
-        self.assertIn("write counts", result.found)
-
-
-class ScenarioMutationDetectionTest(unittest.TestCase):
-    """Break one guard at a time on CarefulSync and confirm the exact scenario catches it."""
-
-    def _run_broken(self, sync_cls: type[Any], scenario_id: str) -> ScenarioResult:
-        adapter = InMemorySyncAdapter("broken", sync_cls)
-        return run_scenario(adapter, SCENARIO_BY_ID[scenario_id])
-
-    def test_duplicate_event_catches_missing_dedup(self) -> None:
-        class NoDedup(CarefulSync):
-            def _process_events(self) -> None:
-                for event in self.crm.drain_events():
-                    if event["kind"] == "create":
-                        self.billing.sync_create(event["fields"])
-
-        res = self._run_broken(NoDedup, "duplicate_event")
-        self.assertEqual(res.status, FAIL)
-
-    def test_out_of_order_catches_blind_event_apply(self) -> None:
-        class BlindOrder(CarefulSync):
-            def run_sync(self) -> None:
-                events = self.crm.drain_events()
-                if not self.links:
-                    super().run_sync()
-                    return
-                for event in events:
-                    if event["kind"] == "update":
-                        link = self._find_link("crm", event["record_id"])
-                        if link:
-                            self.billing.sync_update(link.billing_id, event["fields"])
-
-        res = self._run_broken(BlindOrder, "out_of_order_events")
-        self.assertEqual(res.status, FAIL)
-
-    def test_same_field_conflict_catches_crm_always_wins(self) -> None:
-        class CrmAlwaysWins(CarefulSync):
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                for link in self.links:
-                    c = crm_by_id[link.crm_id]
-                    b = bill_by_id[link.billing_id]
-                    if c["phone"] != b["phone"]:
-                        self.billing.sync_update(link.billing_id, {"phone": c["phone"]})
-                        link.base["phone"] = c["phone"]
-
-        res = self._run_broken(CrmAlwaysWins, "same_field_conflict")
-        self.assertEqual(res.status, FAIL)
-
-    def test_different_field_merge_catches_whole_record_overwrite(self) -> None:
-        class WholeRecordLWW(CarefulSync):
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                for link in self.links:
-                    c = crm_by_id[link.crm_id]
-                    b = bill_by_id[link.billing_id]
-                    # Billing is newer in this scenario; copying whole record wipes CRM company.
-                    self.crm.sync_update(link.crm_id, {f: b[f] for f in SYNC_FIELDS})
-
-        res = self._run_broken(WholeRecordLWW, "different_field_merge")
-        self.assertEqual(res.status, FAIL)
-
-    def test_sync_loop_catches_missing_echo_guard(self) -> None:
-        class EchoesBack(CarefulSync):
-            def _process_events(self) -> None:
-                for event in self.billing.drain_events():
-                    if event.get("actor") == "sync":
-                        link = self._find_link("billing", event["record_id"])
-                        if link:
-                            self.crm.sync_update(link.crm_id, event["fields"])
-                super()._process_events()
-
-        res = self._run_broken(EchoesBack, "sync_loop")
-        self.assertEqual(res.status, FAIL)
-
-    def test_timeout_after_save_catches_blind_retry(self) -> None:
-        class BlindCreate(CarefulSync):
-            def run_sync(self) -> None:
-                linked = {link.crm_id for link in self.links}
-                for c in self._fetch_all(self.crm):
-                    if c["id"] not in linked:
-                        # Calls create directly without checking if email already exists.
-                        bid = self.billing.sync_create({f: c[f] for f in SYNC_FIELDS})
-                        linked.add(c["id"])
-                        created = self.billing.get(bid)
-                        assert created is not None
-                        self._link_existing_pair(c, created)
-
-        res = self._run_broken(BlindCreate, "timeout_after_save")
-        self.assertEqual(res.status, FAIL)
-
-    def test_delete_vs_edit_catches_resurrection(self) -> None:
-        class ResurrectDeleted(CarefulSync):
-            def _process_events(self) -> None:
-                self.crm.drain_events()
-                self.billing.drain_events()
-
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                for link in list(self.links):
-                    if link.crm_id not in crm_by_id and link.billing_id in bill_by_id:
-                        b = bill_by_id[link.billing_id]
-                        self.crm.sync_create({f: b[f] for f in SYNC_FIELDS})
-
-        res = self._run_broken(ResurrectDeleted, "delete_vs_edit")
-        self.assertEqual(res.status, FAIL)
-
-    def test_contact_merge_catches_ignored_merge(self) -> None:
-        class IgnoreMerge(CarefulSync):
-            def _handle_merge_event(self, side, keep_id, drop_id, other_sys) -> None:
-                pass
-
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                # Ignore missing dropped side so billing keeps its orphan.
-                kept = {k: v for k, v in bill_by_id.items()}
-                for link in list(self.links):
-                    if link.crm_id not in crm_by_id:
-                        self._remove_link(link)
-                super()._reconcile_linked(crm_by_id, kept)
-
-        res = self._run_broken(IgnoreMerge, "contact_merge")
-        self.assertEqual(res.status, FAIL)
-
-    def test_missing_vs_cleared_catches_skipping_empty_strings(self) -> None:
-        class SkipBlanks(CarefulSync):
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                for link in self.links:
-                    c, b = crm_by_id[link.crm_id], bill_by_id[link.billing_id]
-                    patch = {f: b[f] for f in SYNC_FIELDS if b[f] != "" and b[f] != c[f]}
-                    if patch:
-                        self.crm.sync_update(link.crm_id, patch)
-
-        res = self._run_broken(SkipBlanks, "missing_vs_cleared")
-        self.assertEqual(res.status, FAIL)
-
-    def test_timezone_and_clock_skew_catches_raw_string_compare(self) -> None:
-        class RawStringTime(CarefulSync):
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                for link in self.links:
-                    c, b = crm_by_id[link.crm_id], bill_by_id[link.billing_id]
-                    if c["phone"] != b["phone"]:
-                        # Bug: compares ISO strings alphabetically ("10:05..." < "14:01...").
-                        if c["updated_at"] >= b["updated_at"]:
-                            self.billing.sync_update(link.billing_id, {"phone": c["phone"]})
-                        else:
-                            self.crm.sync_update(link.crm_id, {"phone": b["phone"]})
-
-        res = self._run_broken(RawStringTime, "timezone_and_clock_skew")
-        self.assertEqual(res.status, FAIL)
-
-    def test_opt_out_wins_catches_lww_clearing_opt_out(self) -> None:
-        class NoOptOutLatch(CarefulSync):
-            def _reconcile_linked(self, crm_by_id, bill_by_id) -> None:
-                for link in self.links:
-                    c, b = crm_by_id[link.crm_id], bill_by_id[link.billing_id]
-                    # Overwrites opted_out with newer side's False.
-                    if b["updated_at"] > c["updated_at"]:
-                        self.crm.sync_update(
-                            link.crm_id, {"opted_out": b["opted_out"], "name": b["name"]}
-                        )
-                    elif c["updated_at"] > b["updated_at"]:
-                        self.billing.sync_update(
-                            link.billing_id, {"opted_out": c["opted_out"], "company": c["company"]}
-                        )
-
-        res = self._run_broken(NoOptOutLatch, "opt_out_wins")
-        self.assertEqual(res.status, FAIL)
-
-    def test_large_initial_import_catches_missing_pagination(self) -> None:
-        class PageOneOnly(CarefulSync):
-            def _fetch_all(self, system: ContactSystem) -> list[dict[str, Any]]:
-                page, _ = system.list_page(cursor=0)
-                return page
-
-        res = self._run_broken(PageOneOnly, "large_initial_import")
-        self.assertEqual(res.status, FAIL)
-
-    def test_rate_limit_catches_dropping_429(self) -> None:
-        class Drop429(CarefulSync):
-            def reset(self) -> None:
-                super().reset()
-                self.attempted: set[str] = set()
-
-            def run_sync(self) -> None:
-                for c in self._fetch_all(self.crm):
-                    if c["id"] in self.attempted:
-                        continue
-                    self.attempted.add(c["id"])
-                    try:
-                        self.billing.sync_create({f: c[f] for f in SYNC_FIELDS})
-                    except Exception:
-                        continue
-
-        res = self._run_broken(Drop429, "rate_limit_mid_batch")
-        self.assertEqual(res.status, FAIL)
-
-    def test_crash_and_retry_catches_uncheckpointed_duplicates(self) -> None:
-        class EndOfBatchOnly(CarefulSync):
-            def run_sync(self) -> None:
-                created = []
-                for c in self._fetch_all(self.crm):
-                    if not self._find_link("crm", c["id"]):
-                        bid = self.billing.sync_create({f: c[f] for f in SYNC_FIELDS})
-                        created.append((c, bid))
-                for c, bid in created:
-                    rec = self.billing.get(bid)
-                    assert rec is not None
-                    self._link_existing_pair(c, rec)
-
-        res = self._run_broken(EndOfBatchOnly, "crash_and_retry")
-        self.assertEqual(res.status, FAIL)
-
-    def test_email_normalization_catches_raw_email_match(self) -> None:
-        class RawEmailMatch(CarefulSync):
-            def run_sync(self) -> None:
-                bill_emails = {r["email"] for r in self._fetch_all(self.billing)}
-                crm_emails = {r["email"] for r in self._fetch_all(self.crm)}
-                for c in self._fetch_all(self.crm):
-                    if c["email"] not in bill_emails:
-                        self.billing.sync_create({f: c[f] for f in SYNC_FIELDS})
-                for b in self._fetch_all(self.billing):
-                    if b["email"] not in crm_emails:
-                        self.crm.sync_create({f: b[f] for f in SYNC_FIELDS})
-
-        res = self._run_broken(RawEmailMatch, "email_normalization")
-        self.assertEqual(res.status, FAIL)
-
-
-class DefensiveAndCliTest(unittest.TestCase):
-    """Check defensive input validation, crash isolation and CLI exit codes."""
-
-    def test_invalid_side_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            validate_side("erp")
-
-    def test_unhandled_sync_crash_becomes_fail_not_abort(self) -> None:
-        class CrashingAdapter(BasicCapabilitiesAdapter):
-            def run_sync(self) -> SyncStats:
-                raise RuntimeError("unexpected database error")
-
-        adapter = CrashingAdapter(InMemorySyncAdapter("crasher", CarefulSync))
-        res = run_scenario(adapter, SCENARIO_BY_ID["different_field_merge"])
-        self.assertEqual(res.status, FAIL)
-        self.assertIn("RuntimeError", res.found)
-
-    def test_cli_exit_codes(self) -> None:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            self.assertEqual(cli.main([]), 0)
-            self.assertEqual(cli.main(["--sync", "careful", "--strict"]), 0)
-            self.assertEqual(cli.main(["--sync", "webhook", "--strict"]), 1)
-            self.assertEqual(
-                cli.main(["--sync", "careful", "--basic-adapter", "--strict"]), 1
-            )
-        output = buf.getvalue()
-        self.assertIn("OVERALL", output)
-        self.assertIn("COULDN'T CHECK", output)
-
-    def test_format_comparison_shows_overall_and_scores(self) -> None:
-        reports = [run_suite(make_demo_adapter(n)) for n in ("careful", "webhook", "batch")]
-        table = format_comparison(reports)
-        self.assertIn("careful", table)
-        self.assertIn("webhook", table)
-        self.assertIn("batch", table)
-        self.assertIn("15/0/0", table)
-        self.assertIn("2/13/0", table)
-        self.assertIn("4/11/0", table)
+from tests.helpers import quiet
+from tests.test_broken_syncs import BROKEN
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def report_with(*statuses):
+    """A full report: the given statuses first, then PASS for every other scenario."""
+    padded = [*statuses, *[PASS] * (len(SCENARIOS) - len(statuses))]
+    return SuiteReport("x", tuple(
+        ScenarioResult(s.id, s.title, status, "want", "got")
+        for s, status in zip(SCENARIOS, padded)
+    ))
+
+
+class VerdictTest(unittest.TestCase):
+    def test_overall(self):
+        self.assertEqual(report_with().overall, PASS)
+        self.assertEqual(report_with(COULD_NOT_CHECK).overall, COULD_NOT_CHECK)
+        self.assertEqual(report_with(FAIL, COULD_NOT_CHECK).overall, FAIL)
+
+    def test_anything_less_than_a_full_run_has_no_overall_result(self):
+        full = report_with().results
+        self.assertEqual(SuiteReport("x", ()).overall, "0 of 18 run")
+        self.assertEqual(SuiteReport("x", full[:1]).overall, "1 of 18 run")
+        self.assertEqual(SuiteReport("x", full[:17]).overall, "17 of 18 run")
+        self.assertEqual(SuiteReport("x", full[:1] * 18).overall, "18 of 18 run")
+        self.assertNotIn("Overall", format_report(SuiteReport("x", full[:1])))
+        self.assertIn("No overall result: 1 of 18 run", format_report(SuiteReport("x", full[:1])))
+        self.assertIn("NO OVERALL RESULT", format_comparison([SuiteReport("x", full[:1])]))
+
+    def test_report_lists_what_was_not_checked(self):
+        text = format_report(report_with(PASS, COULD_NOT_CHECK))
+        self.assertIn("Overall: COULDN'T CHECK (17 passed, 0 failed, 1 couldn't check)", text)
+        self.assertIn(f"Not checked, so not passed: {SCENARIOS[1].id}", text)
+
+    def test_each_scenario_runs_in_both_directions(self):
+        adapter = make_demo_adapter("careful")
+        first_side = []
+        create = adapter.create
+        adapter.create = lambda side, fields: first_side.append(side) or create(side, fields)
+        for scenario in SCENARIOS:
+            first_side.clear()
+            quiet(run_suite, adapter, [scenario])
+            self.assertEqual({"crm", "billing"}, set(first_side), scenario.id)
+
+
+class DemoSyncTest(unittest.TestCase):
+    def results(self, name, basic=False):
+        report, _ = quiet(run_suite, make_demo_adapter(name, basic))
+        by_status = {PASS: set(), FAIL: set(), COULD_NOT_CHECK: set()}
+        for r in report.results:
+            by_status[r.status].add(r.id)
+        return report, by_status
+
+    def test_careful_passes_all_18(self):
+        report, _ = self.results("careful")
+        self.assertEqual((report.overall, report.passed), (PASS, 18))
+
+    def test_webhook(self):
+        # 2 pass, 1 cannot be checked because it never reads lists. 18 - 2 - 1 = 15 fail.
+        report, found = self.results("webhook")
+        self.assertEqual(found[PASS], {"different_field_merge", "large_initial_import"})
+        self.assertEqual(found[COULD_NOT_CHECK], {"empty_list"})
+        self.assertEqual((report.overall, report.failed), (FAIL, 15))
+
+    def test_batch(self):
+        # 2 pass, 3 cannot be checked because it never reads notices. 18 - 2 - 3 = 13 fail.
+        report, found = self.results("batch")
+        self.assertEqual(found[PASS], {"same_field_conflict", "empty_list"})
+        self.assertEqual(
+            found[COULD_NOT_CHECK], {"duplicate_event", "out_of_order_events", "sync_loop"})
+        self.assertEqual((report.overall, report.failed), (FAIL, 13))
+
+    def test_basic_adapter_leaves_11_unchecked(self):
+        report, found = self.results("careful", basic=True)
+        self.assertEqual(found[PASS], {
+            "different_field_merge", "delete_vs_edit", "missing_vs_cleared", "opt_out_wins",
+            "opt_out_first_copy", "large_initial_import", "email_normalization"})
+        self.assertEqual((report.overall, report.could_not_check), (COULD_NOT_CHECK, 11))
+
+
+class CarefulSyncTest(unittest.TestCase):
+    """Protections that the scenarios do not reach."""
+
+    def setUp(self):
+        self.adapter = InMemorySyncAdapter("careful", CarefulSync)
+        self.crm, self.billing = self.adapter.systems["crm"], self.adapter.systems["billing"]
+        self.sync = self.adapter.sync
+
+    def names(self):
+        return [sorted(r["name"] for r in s.list_all()) for s in (self.crm, self.billing)]
+
+    def people(self, total):
+        ids = [self.crm.user_create({"email": f"{i}@example.com"}) for i in range(total)]
+        self.sync.run_sync()
+        return ids
+
+    def test_brake_on_an_empty_list_of_any_size(self):
+        for total in (1, 2, 5):
+            self.setUp()
+            self.people(total)
+            self.crm.inject_failure("empty_list")
+            self.assertRaises(SyncStopped, self.sync.run_sync)
+            self.assertEqual(len(self.billing.list_all()), total)
+
+    def test_brake_on_more_than_three_deletes_at_once(self):
+        ids = self.people(10)
+        for record_id in ids[:4]:
+            self.crm.user_delete(record_id)
+        self.assertRaises(SyncStopped, self.sync.run_sync)
+        self.assertEqual(len(self.billing.list_all()), 10)
+
+    def test_three_deletes_go_through(self):
+        ids = self.people(10)
+        for record_id in ids[:3]:
+            self.crm.user_delete(record_id)
+        self.sync.run_sync()
+        self.assertEqual(len(self.billing.list_all()), 7)
+
+    def test_blank_emails_never_link_two_people_even_after_a_timeout(self):
+        self.billing.user_create({"name": "Alice", "phone": "1"})
+        self.sync.run_sync()
+        bob = self.crm.user_create({"name": "Bob", "phone": "2"})
+        self.billing.inject_failure("timeout_after_save")
+        self.assertRaises(SyncTimeoutError, self.sync.run_sync)
+        self.sync.run_sync()
+        self.crm.user_update(bob, {"phone": "3"})
+        self.sync.run_sync()
+        for system in (self.crm, self.billing):
+            self.assertEqual({r["phone"] for r in system.list_all() if r["name"] == "Alice"}, {"1"})
+        self.assertEqual({"Alice", "Bob"}, set(self.names()[0]) | set(self.names()[1]))
+
+    def test_two_new_people_without_an_email_stay_two_people(self):
+        self.crm.user_create({"name": "Alice"})
+        self.billing.user_create({"name": "Bob"})
+        self.sync.run_sync()
+        self.assertEqual(self.names(), [["Alice", "Bob"], ["Alice", "Bob"]])
+
+    def test_people_who_share_an_email_are_left_for_a_person(self):
+        for name in ("Ann", "Bob"):
+            self.crm.user_create({"email": "family@example.com", "name": name})
+        self.billing.user_create({"email": "family@example.com", "name": "Cat"})
+        self.sync.run_sync()
+        self.assertEqual(self.names(), [["Ann", "Bob"], ["Cat"]])
+        self.assertEqual(self.sync.needs_a_person, ["family@example.com"])
+
+    def test_rate_limit_waits_longer_each_time_then_gives_up(self):
+        self.crm.user_create({"email": "a@example.com"})
+        self.billing.inject_failure("rate_limit", count=2)
+        self.sync.run_sync()
+        self.assertEqual(self.adapter.waits, [1, 2])
+        self.crm.user_create({"email": "b@example.com"})
+        self.billing.inject_failure("rate_limit", count=9)
+        self.assertRaises(RateLimitError, self.sync.run_sync)
+        self.assertEqual(self.adapter.waits, [1, 2, 1, 2, 4])
+
+    def test_merge_keeps_an_opt_out_that_only_the_other_side_knew(self):
+        for here, there in ((self.crm, self.billing), (self.billing, self.crm)):
+            keep, drop = (here.user_create({"email": f"{here.name}-{n}@example.com"}) for n in "kd")
+            self.sync.run_sync()
+            copy = there.list_all()[-1]
+            self.assertIn("-d@", copy["email"])
+            there.user_update(copy["id"], {"opted_out": True})
+            here.user_merge(keep, drop)
+            self.sync.run_sync()
+            for system in (here, there):
+                self.assertIs(system.list_all()[-1]["opted_out"], True)
+
+    def test_merge_keeps_an_opt_out_made_just_before_it(self):
+        keep, drop, _ = self.people(3)
+        self.crm.user_update(drop, {"opted_out": True})
+        self.crm.user_merge(keep, drop)
+        self.sync.run_sync()
+        for system in (self.crm, self.billing):
+            self.assertEqual([r["opted_out"] for r in system.list_all()], [True, False])
+
+    def test_merge_and_then_delete_removes_both(self):
+        keep, drop, _ = self.people(3)
+        self.crm.user_update(drop, {"opted_out": True})
+        self.crm.user_merge(keep, drop)
+        self.crm.user_delete(keep)
+        self.sync.run_sync()
+        self.assertEqual([len(s.list_all()) for s in (self.crm, self.billing)], [1, 1])
+
+    def test_merge_into_a_contact_it_never_saw_keeps_the_old_copy(self):
+        drop = self.crm.user_create({"email": "d@example.com", "company": "Old Co"})
+        self.sync.run_sync()
+        copy_id = self.billing.list_all()[0]["id"]
+        keep = self.crm.user_create({"email": "k@example.com", "name": "New"})
+        self.crm.user_merge(keep, drop)
+        self.sync.run_sync()
+        rows = self.billing.list_all()
+        self.assertEqual([(r["id"], r["email"], r["company"]) for r in rows],
+                         [(copy_id, "k@example.com", "Old Co")])
+
+
+class DemoSystemTest(unittest.TestCase):
+    def setUp(self):
+        self.system = ContactSystem("crm", prefix="DEMO-CRM")
+
+    def test_pages(self):
+        for i in range(175):
+            self.system.user_create({"email": f"{i}@example.com"})
+        sizes, cursor = [], 0
+        while cursor is not None:
+            page, cursor = self.system.list_page(cursor)
+            sizes.append(len(page))
+        self.assertEqual(sizes, [50, 50, 50, 25])  # 175 in pages of 50
+
+    def test_forced_failures_fire_on_time_and_are_counted(self):
+        limited = self.system.inject_failure("rate_limit", after=2, count=1)
+        self.system.sync_create({})
+        self.system.sync_create({})
+        self.assertEqual(limited(), 0)
+        self.assertRaises(RateLimitError, self.system.sync_create, {})
+        crashed = self.system.inject_failure("crash")
+        self.assertRaises(SimulatedCrash, self.system.sync_create, {})
+        self.assertEqual(len(self.system.list_all()), 2)  # both refused before saving
+        timed_out = self.system.inject_failure("timeout_after_save")
+        self.assertRaises(SyncTimeoutError, self.system.sync_create, {})
+        self.assertEqual(len(self.system.list_all()), 3)  # saved, then timed out
+        self.assertEqual((limited(), crashed(), timed_out()), (1, 1, 1))
+        self.assertRaises(ValueError, self.system.inject_failure, "typo")
+
+    def test_replayed_notices_count_only_once_read(self):
+        self.system.user_create({})
+        counter = self.system.replay_events("duplicate")
+        self.assertEqual(counter(), 0)
+        first, second = self.system.read_events()
+        self.assertEqual(first["event_id"], second["event_id"])
+        self.assertEqual(counter(), 1)
+        self.assertRaises(ValueError, self.system.replay_events, "typo")
+
+    def test_merge_fills_gaps_but_leaves_opt_out_to_the_sync(self):
+        keep = self.system.user_create({"name": "Keep"})
+        drop = self.system.user_create({"name": "Drop", "company": "Co", "opted_out": True})
+        self.system.user_merge(keep, drop)
+        row, = self.system.list_all()
+        self.assertEqual((row["name"], row["company"], row["opted_out"]), ("Keep", "Co", False))
+
+    def test_time_without_a_zone_is_refused(self):
+        self.assertRaises(ValueError, parse_utc, "2026-06-15T10:00:00")
+
+
+class CommandLineTest(unittest.TestCase):
+    def test_exit_codes(self):
+        for args, code in (
+            ([], 0),
+            (["--strict"], 1),
+            (["--sync", "careful", "--strict"], 0),
+            (["--sync", "webhook", "--strict"], 1),
+            (["--sync", "careful", "--basic-adapter", "--strict"], 1),
+            (["--sync", "careful", "--scenario", "sync_loop", "--strict"], 1),
+        ):
+            self.assertEqual(quiet(cli.main, args)[0], code, args)
+
+    def test_one_scenario_never_prints_an_overall_pass(self):
+        for args in (["--scenario", "sync_loop"], ["--sync", "careful", "--scenario", "sync_loop"]):
+            _, text = quiet(cli.main, args)
+            self.assertIn("1 of 18 run", text)
+            self.assertNotRegex(text, r"(OVERALL|Overall:?) +PASS")
+
+
+class RepoTest(unittest.TestCase):
+    def test_no_network_imports(self):
+        banned = {"urllib", "http", "socket", "ssl", "requests", "httpx", "aiohttp", "subprocess"}
+        files = [ROOT / "run.py", *(p for d in ("kit", "demo", "templates")
+                                    for p in (ROOT / d).glob("*.py"))]
+        self.assertEqual(len(files), 14)  # run.py + 5 in kit + 6 in demo + 2 in templates
+        for path in files:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else (
+                    [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+                self.assertFalse({n.split(".")[0] for n in names} & banned, path)
+
+    def test_readme_matches_the_program(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for args in ([], ["--sync", "careful", "--basic-adapter"]):
+            _, output = quiet(cli.main, args)
+            block = output.strip() if not args else output.strip().splitlines()[-1]
+            self.assertTrue(block in readme, f"README output is out of date for {args}")
+        for scenario in SCENARIOS:
+            self.assertIn(f"`{scenario.id}`", readme)
+        self.assertIn(f"The {len(SCENARIOS)} scenarios", readme)
+        tests = unittest.defaultTestLoader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT))
+        for words in (f"**{tests.countTestCases()} automated tests", f"{len(BROKEN)} broken versions"):
+            self.assertTrue(words in readme, words)
+
+    def test_careful_sync_is_labelled_demo_only(self):
+        self.assertTrue(CarefulSync.__module__ and (ROOT / "demo/sync_careful.py").read_text(
+            encoding="utf-8").startswith('"""DEMO ONLY. DON\'T COPY THIS INTO PRODUCTION.'))
+        self.assertEqual(list(DEMO_SYNCS), ["careful", "webhook", "batch"])
 
 
 if __name__ == "__main__":
