@@ -1,14 +1,23 @@
 """The kit must not touch accounts or contacts that are not its own, and must not blame
 the sync for a problem in the adapter. These tests act as a careless adapter author."""
+import itertools
 import unittest
 
 from demo.adapters import InMemorySyncAdapter
 from demo.sync_careful import CarefulSync
-from kit.adapter import NotSupported, RateLimitError, SyncAdapter, SyncStats, SyncTimeoutError
+from kit.adapter import (
+    NotSupported,
+    RateLimitError,
+    SimulatedCrash,
+    SyncAdapter,
+    SyncStats,
+    SyncTimeoutError,
+)
 from kit.runner import COULD_NOT_CHECK, FAIL, PASS, run_suite
 from kit.safety import SWITCH, SafeAdapter, SafetyStop, kit_email
 from kit.scenarios import SCENARIOS
 from templates.my_adapter import MySyncAdapter
+from tests.test_broken_syncs import BROKEN
 from tests.helpers import BY_ID, break_careful, quiet, run_one
 
 REAL = {"email": "real.person@customer.example", "name": "REAL"}
@@ -89,6 +98,34 @@ class BeforeTheFirstWriteTest(unittest.TestCase):
         self.assertEqual(seen, [[], []])
 
 
+    def test_a_scenario_cannot_be_run_around_the_account_check(self):
+        for adapter in (Recording(), MySyncAdapter()):
+            t = SafeAdapter(adapter)
+            for scenario in SCENARIOS:
+                with self.assertRaises(SafetyStop):
+                    scenario.fn(t, "crm", "crm", "billing")
+            for call in (lambda: t.create("crm", {"email": kit_email("a")}),
+                         lambda: t.delete("crm", "1"), t.run_sync):
+                self.assertRaises(SafetyStop, call)
+        self.assertEqual(Recording().changes, [])
+
+    def test_a_refused_account_stays_closed(self):
+        adapter = Recording()
+        adapter.systems["crm"].user_create(REAL)
+        t = SafeAdapter(adapter)
+        for call in (t.open, lambda: t.create("crm", {"email": kit_email("a")})):
+            with self.assertRaises(SafetyStop):
+                quiet(call)
+        self.assertEqual(adapter.changes, [])
+
+    def test_a_scenario_cannot_use_an_address_outside_the_kit(self):
+        adapter = Recording()
+        t = SafeAdapter(adapter)
+        quiet(t.open)
+        self.assertRaises(ValueError, t.create, "crm", REAL)
+        self.assertEqual(adapter.changes, [])
+
+
 class CleaningUpTest(unittest.TestCase):
     def left(self, adapter):
         return [len(adapter.list_records(side)) for side in ("crm", "billing")]
@@ -98,7 +135,8 @@ class CleaningUpTest(unittest.TestCase):
         report, printed = quiet(run_suite, adapter)
         self.assertEqual(report.overall, PASS)
         self.assertEqual(self.left(adapter), [0, 0])
-        self.assertNotIn("CLEAN-UP", printed)
+        self.assertTrue(printed.endswith("recording: after clean-up, 0 contact(s) left in crm.\n"
+                                         "recording: after clean-up, 0 contact(s) left in billing.\n"))
 
     def test_contacts_left_by_an_earlier_run_are_recognised(self):
         adapter = Recording()
@@ -113,16 +151,19 @@ class CleaningUpTest(unittest.TestCase):
                 raise RuntimeError("404 not found")
 
         adapter = GoneAlready()
-        t = SafeAdapter(adapter)
-        t.create("crm", {"email": kit_email("a")})
-        t.delete_own()
-        self.assertEqual(self.left(adapter), [0, 0])
+        report, printed = quiet(run_suite, adapter, [BY_ID["different_field_merge"]])
+        self.assertEqual((report.passed, self.left(adapter)), (1, [0, 0]))
+        self.assertNotIn("Problem", printed)
 
     def test_a_delete_that_does_not_delete_is_reported_by_name(self):
         adapter = Recording()
-        adapter.delete = lambda side, record_id: None
-        report, printed = quiet(run_suite, adapter)
-        self.assertIn("CLEAN-UP NOT FINISHED", printed)
+        asked = []
+        adapter.delete = lambda side, record_id: asked.append(record_id)
+        report, printed = quiet(run_suite, adapter, [BY_ID["different_field_merge"]])
+        self.assertLess(len(asked), 10)  # it does not keep trying
+        self.assertIn("after clean-up, 1 contact(s) left in crm. Problem: a test contact could not "
+                      "be deleted", printed)
+        self.assertIn("delete test contacts by hand", printed)
         self.assertEqual(report.passed, 0)
         self.assertIn("could not be deleted", report.results[-1].found)
 
@@ -137,7 +178,7 @@ class CleaningUpTest(unittest.TestCase):
         report, printed = quiet(run_suite, adapter, [BY_ID["sync_loop"]])
         self.assertEqual(report.passed, 0)
         self.assertIn("keeps adding them back", report.results[0].found)
-        self.assertIn("CLEAN-UP NOT FINISHED", printed)
+        self.assertIn("1 contact(s) left in crm. Problem", printed)
 
     def test_a_list_cut_off_after_one_page_is_still_emptied(self):
         adapter = Recording()
@@ -145,7 +186,24 @@ class CleaningUpTest(unittest.TestCase):
         report, printed = quiet(run_suite, adapter, [BY_ID["large_initial_import"]])
         self.assertEqual(report.passed, 0)
         self.assertEqual(adapter.systems["crm"].list_all(), [])
-        self.assertNotIn("CLEAN-UP", printed)
+        self.assertIn("list_records() does not show every contact", printed)
+
+    def test_a_list_that_hides_contacts_stops_the_run_and_is_reported(self):
+        adapter = Recording()
+        adapter.list_records = lambda side: []
+        report, printed = quiet(run_suite, adapter)
+        self.assertEqual((report.passed, adapter.changes), (0, ["create"]))
+        self.assertIn("cannot see what is in these accounts", report.results[-1].found)
+        self.assertIn("0 contact(s) left in crm. list_records() does not show every", printed)
+
+    def test_an_account_that_cannot_be_read_at_the_end_is_reported(self):
+        class GoesOffline(Recording):
+            def run_sync(self):
+                self.list_records = lambda side: 1 / 0
+                return super().run_sync()
+
+        _, printed = quiet(run_suite, GoesOffline(), [BY_ID["different_field_merge"]])
+        self.assertIn("an unknown number of contact(s) left in billing. Problem", printed)
 
     def test_a_real_contact_added_during_the_run_stops_it_and_survives(self):
         class SomebodyElse(Recording):
@@ -186,9 +244,21 @@ class CleaningUpTest(unittest.TestCase):
         sync = break_careful(("        # If this times out", "        values['email'] = ''\n"
                                                                "        # If this times out"))
         adapter = InMemorySyncAdapter("loses-email", sync)
-        report, _ = quiet(run_suite, adapter, [BY_ID["different_field_merge"]])
+        report, printed = quiet(run_suite, adapter, [BY_ID["different_field_merge"]])
         self.assertEqual(report.results[0].status, FAIL)
         self.assertEqual(self.left(adapter), [0, 1])
+        self.assertIn("1 contact(s) left in billing. Open this account", printed)
+
+    def test_a_contact_the_kit_made_is_left_alone_once_its_email_is_blank(self):
+        class Blanked(Recording):
+            def run_sync(self):
+                self.systems["crm"].user_update(self.list_records("crm")[0]["id"], {"email": ""})
+                return super().run_sync()
+
+        adapter = Blanked()
+        report, printed = quiet(run_suite, adapter)
+        self.assertEqual((report.passed, self.left(adapter)[0]), (0, 1))
+        self.assertIn("1 contact(s) left in crm. Open this account", printed)
 
     def test_an_extra_copy_under_another_email_cannot_pass(self):
         sync = break_careful(("        self._link_or_copy_new(records)\n",
@@ -221,6 +291,66 @@ class ProofTest(unittest.TestCase):
                 adapter, ["timeout_after_save", "rate_limit_mid_batch", "crash_and_retry",
                           "empty_list"])
 
+    def test_a_counter_that_crashes_does_not_stop_the_run(self):
+        adapter = with_changes(inject_failure=lambda *a, **k: lambda: 1 / 0)
+        self.assert_not_checked(adapter, ["empty_list"], "the counter did not work (ZeroDivision")
+        report, _ = quiet(run_suite, adapter)
+        self.assertEqual((report.passed, report.could_not_check), (14, 4))
+
+    def test_a_count_that_was_already_there_before_the_sync_ran(self):
+        adapter = with_changes(inject_failure=lambda s, side, kind, after=0, count=1: lambda: 9,
+                               replay_events=lambda *a: lambda: 9)
+        self.assert_not_checked(adapter, [
+            "timeout_after_save", "rate_limit_mid_batch", "crash_and_retry", "empty_list",
+            "duplicate_event", "out_of_order_events", "sync_loop"])
+
+    def test_the_kit_cannot_use_up_a_forced_failure_itself(self):
+        """The adapter and the sync share one fake server: whoever calls next gets the failure."""
+
+        def shared(sync_cls):
+            class Shared(InMemorySyncAdapter):
+                def list_records(self, side):
+                    system = self.systems[side]
+                    for kind in ("timeout_after_save", "rate_limit", "crash"):
+                        if system._fails_now(kind):
+                            raise OSError(kind)
+                    return [] if system._fails_now("empty_list") else super().list_records(side)
+
+            return Shared("shared", sync_cls)
+
+        report, _ = quiet(run_suite, shared(CarefulSync))
+        # Only "after 4 writes" is spoiled on such a server: lists would count as calls too.
+        self.assertEqual(report.failed, 0)
+        for name in ("there is no brake on deletes", "a rate-limited edit is dropped",
+                     "a delete is noted as done before it is sent"):
+            replacements, scenario_id, words = BROKEN[name]
+            result = run_one(shared(break_careful(*replacements)), scenario_id)
+            self.assertEqual(result.status, FAIL, result.found)
+            self.assertIn(words, result.found)
+        never_lists = type("NeverLists", (CarefulSync,), {"_copy_deletes": lambda *a: None})
+        blind = shared(never_lists)
+        for system in blind.systems.values():
+            system.list_page = lambda cursor, system=system: (system.list_all(), None)
+        result = run_one(blind, "empty_list")
+        self.assertEqual(result.status, COULD_NOT_CHECK, result.found)
+
+    def test_a_failure_that_comes_before_anything_is_saved(self):
+        def nothing_saved(self, side, kind, after=0, count=1):
+            system, fails = self.systems[side], self.systems[side]._fails_now
+            counter = system.inject_failure("rate_limit", count=count)
+
+            def fails_early(asked):
+                if asked == "rate_limit" and fails("rate_limit"):
+                    raise (SyncTimeoutError if kind == "timeout_after_save" else SimulatedCrash)
+                return False
+
+            system._fails_now = fails_early
+            return counter
+
+        for scenario_id in ("timeout_after_save", "crash_and_retry"):
+            self.assert_not_checked(with_changes(inject_failure=nothing_saved), [scenario_id],
+                                    "before anything was saved")
+
     def test_notices_that_never_arrive(self):
         for nothing in (None, lambda: 0):
             adapter = with_changes(replay_events=lambda *a: nothing)
@@ -228,7 +358,7 @@ class ProofTest(unittest.TestCase):
                 adapter, ["duplicate_event", "out_of_order_events", "sync_loop"])
 
     def test_one_notice_cannot_be_out_of_order(self):
-        adapter = with_changes(replay_events=lambda *a: lambda: 1)
+        adapter = with_changes(replay_events=lambda *a: itertools.count().__next__)  # 0, then 1
         self.assert_not_checked(adapter, ["out_of_order_events"])
 
     def test_clocks_that_never_move(self):
@@ -352,7 +482,7 @@ class TemplateTest(unittest.TestCase):
         self.assertEqual(report.overall, COULD_NOT_CHECK)
         self.assertEqual([len(inner.list_records(s)) for s in ("crm", "billing")], [0, 0])
         self.assertEqual(gone_is_an_error, [])
-        self.assertNotIn("CLEAN-UP", printed)
+        self.assertIn("after clean-up, 0 contact(s) left in billing.\n", printed)
 
     def test_optional_controls_are_not_supported_until_written(self):
         adapter = MySyncAdapter()

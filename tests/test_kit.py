@@ -82,11 +82,11 @@ class DemoSyncTest(unittest.TestCase):
         self.assertEqual((report.overall, report.passed), (PASS, 18))
 
     def test_webhook(self):
-        # 2 pass, 1 cannot be checked because it never reads lists. 18 - 2 - 1 = 15 fail.
+        # 1 passes, 1 cannot be checked because it never reads lists. 18 - 1 - 1 = 16 fail.
         report, found = self.results("webhook")
-        self.assertEqual(found[PASS], {"different_field_merge", "large_initial_import"})
+        self.assertEqual(found[PASS], {"different_field_merge"})
         self.assertEqual(found[COULD_NOT_CHECK], {"empty_list"})
-        self.assertEqual((report.overall, report.failed), (FAIL, 15))
+        self.assertEqual((report.overall, report.failed), (FAIL, 16))
 
     def test_batch(self):
         # 2 pass, 3 cannot be checked because it never reads notices. 18 - 2 - 3 = 13 fail.

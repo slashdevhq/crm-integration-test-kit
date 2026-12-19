@@ -13,6 +13,16 @@ NEW_PAIR = "            if email and len(crm) == len(billing) == 1:\n"
 SHARED = "            elif email and crm and billing:\n"
 AGREE = "        ours, theirs = clean(field, crm[field]), clean(field, billing[field])\n"
 FINISHED = "        self._link_or_copy_new(records)\n"
+RESET = "        self.links: list[Link] = []\n"
+DONE = ((RESET, RESET + "        self.done = False\n"),
+        (FINISHED, FINISHED + "        self.done = True\n"))
+NEW = '                if record["id"] not in linked:\n'
+AGREED = ("        agreed = {f: self._agree(f, crm, billing, link.last or None) "
+          "for f in SYNC_FIELDS}\n")
+SEND_EDIT = '                self._send(self.systems[side].sync_update, record["id"], changes)\n'
+SEND_DELETE = "                    self._send(self.systems[other].sync_delete, link.ids[other])\n"
+# A copied contact's link names the side it was first created on first.
+COPIED = "next(iter(link.ids)) != side"
 
 
 def skip_missing(side):
@@ -66,9 +76,55 @@ BROKEN = {
         "opt_out_first_copy", "very first sync"),
     "opt-out is cleared when two existing contacts are linked": (
         [("return ours or theirs  #", "return bool(last) and (ours or theirs)  #")],
-        "opt_out_first_copy", "very first sync"),
+        "opt_out_first_copy", "the very first sync"),
     "opt-out is lost when an opted-out contact is merged away": (
         [("if opted_out and not", "if False and not")], "opt_out_merge", "merging away"),
+    "opt-out made on the side a contact was copied to is undone": (
+        [(AGREED, AGREED + "        home = next(iter(link.ids))\n        if link.last: agreed"
+          "['opted_out'] = (crm if home == 'crm' else billing)['opted_out']\n")],
+        "opt_out_wins", "Created in crm, changed in billing"),
+    "opt-out only the other side knew is lost in a merge": (
+        [(' or (drop_copy and drop_copy["opted_out"])', "")], "opt_out_merge", "merging away"),
+    "opt-out is lost when a contact is first copied on a later run": (
+        [*DONE, ("for f in SYNC_FIELDS}\n        # If", "for f in SYNC_FIELDS}\n"
+                 "        if self.done: values['opted_out'] = False\n        # If")],
+        "opt_out_first_copy", "a later sync"),
+    "opt-out is lost past contact 50 of the import": (
+        [("for f in SYNC_FIELDS}\n        # If", "for f in SYNC_FIELDS}\n"
+          "        if len(self.links) >= 50: values['opted_out'] = False\n        # If")],
+        "large_initial_import", "After the import"),
+    # The side a contact was copied to is treated as less important
+    "a contact deleted on the side it was copied to comes back": (
+        [(DELETES, DELETES + f"                if {COPIED}:\n"
+          "                    new = self._send(self.systems[side].sync_create, link.last)\n"
+          "                    link.ids[side] = new\n"
+          "                    records[side][new] = self.systems[side].get(new)\n"
+          "                    continue\n")],
+        "delete_vs_edit", "Created in billing, changed in crm"),
+    "an empty list on the copied side means copy everyone again": (
+        [("            if gone and (", f"            if gone and all({COPIED} for link in gone):\n"
+          "                for link in gone: self.links.remove(link)\n                continue\n"
+          "            if gone and (")],
+        "empty_list", "Created in crm, changed in billing"),
+    # After the first run
+    "new contacts are only copied on the first run": (
+        [*DONE, (NEW, NEW.replace(":\n", " and not self.done:\n"))],
+        "large_initial_import", "new contacts on both sides"),
+    "new contacts past page 1 are missed after the first run": (
+        [*DONE, (NEW, NEW.replace(":\n", " and not (self.done and "
+                                  "list(records[side]).index(record['id']) >= 50):\n"))],
+        "large_initial_import", "new contacts on both sides"),
+    "contacts are matched by email on the first run only": (
+        [*DONE, (NEW_PAIR, NEW_PAIR.replace("if email", "if not self.done and email")),
+         (SHARED, "            elif False:\n")],
+        "email_normalization", "a later sync"),
+    "a new contact saved before a timeout is copied again after the first run": (
+        [*DONE, (NEW_PAIR, NEW_PAIR.replace("if email", "if not self.done and email")),
+         (SHARED, "            elif False:\n")],
+        "timeout_after_save", "After a new contact met a timeout_after_save"),
+    "people found on both sides are not linked": (
+        [("                self.links.append(link)\n            elif", "            elif")],
+        "email_normalization", "emptied a field"),
     # One direction missing
     "new billing contacts never reach the CRM": (
         [one_way("billing")], "duplicate_event", "Starting in billing"),
@@ -80,15 +136,21 @@ BROKEN = {
     "CRM deletes never reach billing": (
         [ignore_deletes("crm"), skip_missing("crm")], "delete_vs_edit", "Starting in crm"),
     "billing contacts past page 1 are ignored after the import": (
-        [ignore_past_page_1("billing")], "large_initial_import", "near both ends"),
+        [ignore_past_page_1("billing")], "large_initial_import", "all through the list"),
     "CRM contacts past page 1 are ignored after the import": (
-        [ignore_past_page_1("crm")], "large_initial_import", "near both ends"),
+        [ignore_past_page_1("crm")], "large_initial_import", "all through the list"),
     "only the last 50 contacts are looked at after the import": (
-        [ignore_past_page_1("crm", "[-50:]")], "large_initial_import", "near both ends"),
+        [ignore_past_page_1("crm", "[-50:]")], "large_initial_import", "all through the list"),
     "its own write coming back from the CRM is sent to billing": (
         [blind_echo("crm", "billing")], "sync_loop", "0 write(s) to crm, 1 to billing"),
     "its own write coming back from billing is sent to the CRM": (
         [blind_echo("billing", "crm")], "sync_loop", "1 write(s) to crm, 0 to billing"),
+    "contacts in the middle of the list are ignored after the import": (
+        [ignore_past_page_1("crm", "[:50] + list(records['crm'])[120:]")],
+        "large_initial_import", "all through the list"),
+    "one page of 40 in the middle is ignored after the import": (
+        [ignore_past_page_1("billing", "[:60] + list(records['billing'])[100:]")],
+        "large_initial_import", "all through the list"),
     # Big lists
     "only page 1 is read": (
         [("records += page", "records += page; cursor = None")],
@@ -97,8 +159,8 @@ BROKEN = {
         [("        values = {", "        if len(self.links) >= 50: record = "
           "{**record, 'name': '', 'phone': ''}\n        values = {")],
         "large_initial_import", "After the import"),
-    "a third run over unchanged contacts blanks a name": (
-        [(START, COUNT_RUNS + "        if self.run == 3: self.systems['billing']"
+    "a run over unchanged contacts blanks a name": (
+        [(START, COUNT_RUNS + "        if self.run == 4: self.systems['billing']"
           ".sync_update(self.links[0].ids['billing'], {'name': ''})\n")],
         "large_initial_import", "one more sync"),
     # Edits
@@ -129,6 +191,22 @@ BROKEN = {
         [(NEW_PAIR, "            if False:\n")], "timeout_after_save", "a later edit"),
     "a rate-limited contact is dropped": (
         [("self.sleep(wait)", "return 'lost'")], "rate_limit_mid_batch", "a rate limit part-way"),
+    "a rate-limited edit is dropped": (
+        [(SEND_EDIT, "                try: self.systems[side].sync_update(record['id'], changes)\n"
+          "                except RateLimitError: pass\n")],
+        "rate_limit_mid_batch", "After an edit met a rate_limit"),
+    "a rate-limited delete is dropped, so the contact comes back": (
+        [(SEND_DELETE, "                    try: self.systems[other].sync_delete(link.ids[other])\n"
+          "                    except RateLimitError: pass\n")],
+        "rate_limit_mid_batch", "After a delete met a rate_limit"),
+    "an edit is noted as done before it is sent": (
+        [(AGREED, AGREED + "        link.last, before = agreed, link.last\n"
+          "        if before == agreed: return\n")],
+        "crash_and_retry", "After an edit met a crash"),
+    "a delete is noted as done before it is sent": (
+        [(DELETES, DELETES + "                self.links.remove(link)\n"),
+         ("                self.links.remove(link)\n\n", "\n")],
+        "crash_and_retry", "After a delete met a crash"),
     "a restart after a crash copies everything again": (
         [*NO_MATCH, (START, START + "        kept = list(self.links); self.links = []\n"),
          (FINISHED, FINISHED + "        self.links += kept\n")],
@@ -178,10 +256,22 @@ class BrokenSyncTest(unittest.TestCase):
             with self.subTest(scenario_id):
                 result = run_sync_class(idle, scenario_id)
                 self.assertEqual(result.status, FAIL)
-                if scenario_id in ("delete_vs_edit", "opt_out_wins", "empty_list"):
+                if scenario_id in (
+                    "out_of_order_events", "same_field_conflict", "different_field_merge",
+                    "sync_loop", "delete_vs_edit", "missing_vs_cleared", "opt_out_wins",
+                    "timezone_and_clock_skew", "empty_list",
+                ):
                     self.assertIn("After the first sync", result.found)
                 if scenario_id in ("contact_merge", "opt_out_merge"):
                     self.assertIn("Before the merge", result.found)
+
+
+    def test_a_sync_that_stops_after_its_first_run_is_not_excused_for_missing_counts(self):
+        once = break_careful((START, COUNT_RUNS + "        if self.run > 1: return\n"),
+                             (RESET, RESET + "        self.run = 0\n"))
+        result = run_sync_class(once, "sync_loop")
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("After one edit", result.found)
 
 
 class NoticeDrivenSyncTest(unittest.TestCase):

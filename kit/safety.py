@@ -5,6 +5,7 @@ the kit made, checks that your adapter did what it was asked, and collects proof
 forced failures and repeated notices really happened.
 """
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -47,15 +48,36 @@ def clean_email(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
+@dataclass
+class Proof:
+    """How often a forced failure or replayed notice happened while the sync was running."""
+
+    what: str
+    needed: int
+    counter: Counter
+    seen: int = 0
+
+    def count(self) -> int:
+        try:
+            value = self.counter()
+        except Exception as exc:
+            raise NotSupported(f"no proof this was tested: {self.what}: the counter did not "
+                               f"work ({type(exc).__name__}: {exc})") from exc
+        if not isinstance(value, int):
+            raise NotSupported(f"no proof this was tested: {self.what}: counted {value!r}")
+        return value
+
+
 class SafeAdapter:
     def __init__(self, adapter: SyncAdapter) -> None:
         self._adapter = adapter
-        self._made: dict[str, set[str]] = {side: set() for side in SIDES}
+        self._opened = False
+        self._list_is_incomplete = False
         self._forget_scenario()
 
     def _forget_scenario(self) -> None:
         self._unconfirmed: dict[tuple[str, str], dict[str, Any] | None] = {}
-        self._proofs: list[tuple[str, int, Counter]] = []
+        self._proofs: list[Proof] = []
         self._failure_forced = False
 
     # --- Protecting the accounts ---
@@ -75,41 +97,67 @@ class SafeAdapter:
                 count = len(self._rows(side))
                 print(f"{self._adapter.name}: {side} = {name} ({count} contacts)")
             self._refuse_strangers()
+            self._opened = True
         except (AdapterProblem, NotSupported) as exc:
             raise SafetyStop(f"Could not check that both accounts are empty: {exc}") from exc
 
     def prepare(self) -> None:
         """Before each scenario: check the accounts again, then start clean."""
+        if self._list_is_incomplete:
+            raise SafetyStop(
+                "list_records() did not show a contact the kit had just created, so the kit "
+                "cannot see what is in these accounts"
+            )
         self._refuse_strangers()
-        self.delete_own()
+        for side in SIDES:
+            self._delete_own(side)
         self._call("reset_sync_state")
         self._forget_scenario()
 
-    def delete_own(self) -> None:
-        """Delete the kit's contacts and nothing else. Already gone is fine."""
-        for side in SIDES:
-            error = "something keeps adding them back, perhaps a sync that is still running"
-            for _ in range(MAX_CLEANING_ROUNDS):
-                before = {row["id"] for row in self.list_records(side)}
-                if not before:
-                    break
-                for record_id in before:
-                    try:
-                        self._call("delete", side, record_id)
-                    except AdapterProblem as exc:
-                        error = str(exc)  # Perhaps already gone. The next list decides.
-                if before & {row["id"] for row in self.list_records(side)}:
-                    raise AdapterProblem(f"a test contact could not be deleted from {side}: {error}")
-            else:
-                raise AdapterProblem(f"{side} could not be emptied of test contacts: {error}")
+    def _delete_own(self, side: str) -> None:
+        """Delete the kit's contacts on one side, nothing else. Already gone is fine."""
+        error = "something keeps adding them back, perhaps a sync that is still running"
+        for _ in range(MAX_CLEANING_ROUNDS):
+            before = {row["id"] for row in self.list_records(side)}
+            if not before:
+                return
+            for record_id in before:
+                try:
+                    self._call("delete", side, record_id)
+                except AdapterProblem as exc:
+                    error = str(exc)  # Perhaps already gone. The next list decides.
+            if before & {row["id"] for row in self.list_records(side)}:
+                break
+        raise AdapterProblem(f"a test contact could not be deleted from {side}: {error}")
 
-    def _is_ours(self, side: str, row: dict[str, Any]) -> bool:
-        email = clean_email(row["email"])
-        return bool(KIT_EMAIL.fullmatch(email)) or (not email and row["id"] in self._made[side])
+    def clean_up(self) -> None:
+        """After the run: delete the kit's contacts, then say what is left on each side."""
+        for side in SIDES:
+            problem = ""
+            try:
+                self._delete_own(side)
+            except (AdapterProblem, NotSupported) as exc:
+                problem = f" Problem: {exc}."
+            try:
+                left = str(len(self._rows(side)))
+            except (AdapterProblem, NotSupported) as exc:
+                left, problem = "an unknown number of", f" Problem: {exc}."
+            if self._list_is_incomplete:
+                problem += " list_records() does not show every contact, so there may be more."
+            advice = "" if left == "0" and not problem else (
+                f"{problem} Open this account, check what is there, and delete test contacts by "
+                f"hand before the next run. The kit only deletes contacts with its own test emails."
+            )
+            name = self._adapter.name
+            print(f"{name}: after clean-up, {left} contact(s) left in {side}.{advice}")
+
+    @staticmethod
+    def _is_ours(row: dict[str, Any]) -> bool:
+        return bool(KIT_EMAIL.fullmatch(clean_email(row["email"])))
 
     def _strangers(self) -> dict[str, int]:
         counts = {
-            side: sum(not self._is_ours(side, row) for row in self._rows(side)) for side in SIDES
+            side: sum(not self._is_ours(row) for row in self._rows(side)) for side in SIDES
         }
         return {side: n for side, n in counts.items() if n}
 
@@ -122,7 +170,13 @@ class SafeAdapter:
 
     # --- Calling the adapter ---
 
+    def _require_opened(self) -> None:
+        if not self._opened:
+            raise SafetyStop("The accounts have not been checked. Use run_suite().")
+
     def _call(self, method: str, *args: Any) -> Any:
+        if method not in ("describe_account", "list_records"):
+            self._require_opened()
         try:
             return getattr(self._adapter, method)(*args)
         except NotSupported:
@@ -149,7 +203,7 @@ class SafeAdapter:
 
     def list_records(self, side: str) -> list[dict[str, Any]]:
         """The kit's own contacts on one side."""
-        return [row for row in self._rows(side) if self._is_ours(side, row)]
+        return [row for row in self._rows(side) if self._is_ours(row)]
 
     def create(self, side: str, fields: dict[str, Any]) -> str:
         if not KIT_EMAIL.fullmatch(clean_email(fields["email"])):
@@ -157,7 +211,6 @@ class SafeAdapter:
         record_id = self._call("create", side, dict(fields))
         if record_id is None:
             raise AdapterProblem("create() did not return the new contact's ID")
-        self._made[side].add(str(record_id))
         self._unconfirmed[side, str(record_id)] = dict(fields)
         return str(record_id)
 
@@ -171,12 +224,12 @@ class SafeAdapter:
         self._unconfirmed[side, record_id] = None
 
     def merge(self, side: str, keep_id: str, drop_id: str) -> None:
-        self._confirm_changes()
         self._call("merge", side, keep_id, drop_id)
-        self._unconfirmed[side, drop_id] = None
 
     def _confirm_changes(self) -> None:
         """Check the adapter really made the test's changes, before judging the sync."""
+        if not self._unconfirmed:
+            return
         rows = {(side, row["id"]): row for side in SIDES for row in self._rows(side)}
         for (side, record_id), fields in self._unconfirmed.items():
             row = rows.get((side, record_id))
@@ -185,6 +238,7 @@ class SafeAdapter:
                     raise AdapterProblem(f"a deleted or merged contact is still listed on {side}")
                 continue
             if row is None:
+                self._list_is_incomplete = True
                 raise AdapterProblem(
                     f"list_records() does not show a contact just created on {side}. Read every "
                     f"page, and check the ID that create() returns"
@@ -200,7 +254,18 @@ class SafeAdapter:
 
     def run_sync(self, allow: tuple[type[Exception], ...] = ()) -> SyncStats | None:
         """Run the sync once. Returns None if it stopped with an error in `allow`."""
+        self._require_opened()
         self._confirm_changes()
+        # Only what happens during this call counts. The kit's own calls could set off a
+        # forced failure too, if the adapter and the sync share one fake server.
+        before = [proof.count() for proof in self._proofs]
+        try:
+            return self._run_sync(allow)
+        finally:
+            for proof, count in zip(self._proofs, before):
+                proof.seen += proof.count() - count
+
+    def _run_sync(self, allow: tuple[type[Exception], ...]) -> SyncStats | None:
         try:
             stats = self._adapter.run_sync()
         except NotSupported:
@@ -248,12 +313,14 @@ class SafeAdapter:
     def replay_events(self, side: str, mode: str) -> None:
         counter = self._call("replay_events", side, mode)
         needed = 2 if mode == "reverse" else 1
-        self._proofs.append((f"notices delivered ({mode})", needed, counter))
+        self._proofs.append(Proof(f"notices delivered ({mode})", needed, counter))
 
     def inject_failure(self, side: str, kind: str, after: int = 0, count: int = 1) -> None:
+        """Make the changes first: nothing may touch the accounts until the sync has run."""
+        self._confirm_changes()
         counter = self._call("inject_failure", side, kind, after, count)
         self._failure_forced = True
-        self._proofs.append((f"failures forced ({kind})", 1, counter))
+        self._proofs.append(Proof(f"failures forced ({kind})", 1, counter))
 
     def finish(self) -> None:
         """Last checks before a scenario may pass."""
@@ -262,7 +329,9 @@ class SafeAdapter:
                 f"{side} now holds {n} contact(s) without a kit test email. The sync probably "
                 f"lost or changed the address. The kit will not delete them"
             )
-        for what, needed, counter in self._proofs:
-            seen = counter() if callable(counter) else None
-            if not isinstance(seen, int) or seen < needed:
-                raise NotSupported(f"no proof this was tested: {what}: {seen}")
+        self.require_proof()
+
+    def require_proof(self) -> None:
+        for proof in self._proofs:
+            if proof.seen < proof.needed:
+                raise NotSupported(f"no proof this was tested: {proof.what}: {proof.seen}")

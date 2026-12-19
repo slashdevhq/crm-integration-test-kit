@@ -6,9 +6,9 @@ with every scenario passed may say PASS.
 from dataclasses import dataclass
 from typing import Iterable
 
-from .adapter import NotSupported, SyncAdapter
+from .adapter import SIDES, NotSupported, SyncAdapter
 from .safety import AdapterProblem, Broken, SafeAdapter, SafetyStop
-from .scenarios import SCENARIOS, Scenario
+from .scenarios import SCENARIOS, Scenario, other
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -57,10 +57,10 @@ class SuiteReport:
         return COULD_NOT_CHECK if self.could_not_check else PASS
 
 
-def _run_one_way(t: SafeAdapter, scenario: Scenario, a: str, b: str) -> tuple[str, str]:
+def _run_one_way(t: SafeAdapter, scenario: Scenario, home: str, a: str) -> tuple[str, str]:
     try:
         t.prepare()
-        found = scenario.fn(t, a, b)
+        found = scenario.fn(t, home, a, other(a))
         t.finish()
         return PASS, found
     except Broken as exc:
@@ -74,19 +74,21 @@ def _run_one_way(t: SafeAdapter, scenario: Scenario, a: str, b: str) -> tuple[st
 
 
 def _run_scenario(t: SafeAdapter, scenario: Scenario) -> ScenarioResult:
-    """Run both directions and report the worse one."""
-    ways = {
-        "crm": _run_one_way(t, scenario, "crm", "billing"),
-        "billing": _run_one_way(t, scenario, "billing", "crm"),
-    }
+    """Run every combination of sides and report the worst."""
+    ways = {}
+    for home in SIDES:
+        ways[f"Starting in {home}"] = _run_one_way(t, scenario, home, home)
+        if scenario.change_on_copied_side:
+            label = f"Created in {home}, changed in {other(home)}"
+            ways[label] = _run_one_way(t, scenario, home, other(home))
     statuses = {status for status, _ in ways.values()}
     worst = next(s for s in (FAIL, COULD_NOT_CHECK, PASS) if s in statuses)
-    texts = {side: text for side, (status, text) in ways.items() if status == worst}
-    if len(texts) == 2 and len(set(texts.values())) == 1:
-        found = texts["crm"]
-    else:
-        found = " | ".join(f"Starting in {side}: {text}" for side, text in texts.items())
-    return ScenarioResult(scenario.id, scenario.title, worst, scenario.expected, found)
+    texts = [f"{way}: {text}" for way, (status, text) in ways.items() if status == worst]
+    if len(texts) == len(ways) and len({text for _, text in ways.values()}) == 1:
+        texts = [next(iter(ways.values()))[1]]
+    return ScenarioResult(
+        scenario.id, scenario.title, worst, scenario.expected, "\n                ".join(texts)
+    )
 
 
 def run_suite(adapter: SyncAdapter, scenarios: Iterable[Scenario] = SCENARIOS) -> SuiteReport:
@@ -99,10 +101,7 @@ def run_suite(adapter: SyncAdapter, scenarios: Iterable[Scenario] = SCENARIOS) -
     try:
         results = tuple(_run_scenario(t, s) for s in scenarios)
     finally:
-        try:
-            t.delete_own()
-        except (AdapterProblem, NotSupported) as exc:
-            print(f"{adapter.name}: CLEAN-UP NOT FINISHED. {exc}")
+        t.clean_up()
     return SuiteReport(adapter.name, results)
 
 
