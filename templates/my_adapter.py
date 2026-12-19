@@ -12,6 +12,9 @@ merge and delete contacts, and your sync runs for real on both accounts.
    COULDN'T CHECK, never as a pass.
 4. Set the confirmation below to True, then run: python3 my_sync_adapter.py
 
+A full run creates about 570 contacts and starts your sync about 260 times, so check your
+plan's limits first.
+
 Before the first write the kit shows both accounts and refuses to start if either one
 holds a contact the kit did not make. You never write code that clears an account: the
 kit deletes its own contacts, one ID at a time.

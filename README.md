@@ -232,6 +232,7 @@ No. These 18 situations ended well in your test accounts. The next section lists
 - **Alerts.** A sync that hides its errors can still pass, as long as its next run repairs the damage.
 - How long your sync waits after a rate limit, or whether it would annoy a real tool.
 - A contact whose email address changes, people who share an address, or contacts with no email. Separate tests cover the last two for the careful sync only.
+- A contact that is deleted and later added again with the same email, a name that is emptied, or edits made while a sync is running.
 - Lists that are cut short instead of empty, tools that show more than about 170 contacts per page, or an empty answer during the very first sync.
 - Timeouts, rate limits and crashes during a merge or an opt-out. They are tested on new contacts, company edits and deletes.
 - A timeout your sync solves within the same run. The kit then can't tell whether the contact was really saved first.
