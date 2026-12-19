@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Keep real exports, logs and credentials out of git.
+*.csv
+*.json
+*.log
+.env*
+.DS_Store
